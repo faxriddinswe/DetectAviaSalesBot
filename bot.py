@@ -71,7 +71,8 @@ def _load_dotenv(path: str = ".env") -> None:
 _load_dotenv()
 DATA_DIR = Path(os.environ.get("DATA_DIR", "./data"))
 STATE_FILE = DATA_DIR / "state.json"
-SESSION_FILE = DATA_DIR / "session.json"
+SESSION_FILE = DATA_DIR / "session.json"   # /cookies orqali kelgan, bir martalik
+PROFILE_DIR = DATA_DIR / "profile"          # doimiy brauzer profili (sessiya shu yerda)
 
 log = logging.getLogger("avia")
 
@@ -160,6 +161,21 @@ def parse_results(page_html: str) -> dict:
 
 
 # ----------------------------------------------------------------------------- brauzer
+async def open_profile(p, headless: bool):
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    return await p.chromium.launch_persistent_context(
+        str(PROFILE_DIR), headless=headless, user_agent=UA, locale="uz-UZ", timezone_id="Asia/Tashkent")
+
+
+async def seed_cookies(ctx) -> None:
+    """Telegramdagi /cookies orqali berilgan cookie'larni profilga qo'shadi (bir martalik)."""
+    if SESSION_FILE.exists():
+        try:
+            await ctx.add_cookies(json.loads(SESSION_FILE.read_text())["cookies"])
+        finally:
+            SESSION_FILE.unlink(missing_ok=True)
+
+
 async def fetch_snapshot(headed: bool = False) -> dict:
     from playwright.async_api import async_playwright, Error as PWError, TimeoutError as PWTimeout
 
@@ -168,14 +184,12 @@ async def fetch_snapshot(headed: bool = False) -> dict:
     for attempt in range(1, 4):
         try:
             async with async_playwright() as p:
-                browser = await p.chromium.launch(headless=not headed)
-                kw = dict(user_agent=UA, locale="uz-UZ", timezone_id="Asia/Tashkent")
-                if SESSION_FILE.exists():
-                    kw["storage_state"] = str(SESSION_FILE)
-                ctx = await browser.new_context(**kw)
-                page = await ctx.new_page()
-                page.set_default_timeout(45000)
+                # Doimiy profil: CAPTCHA'dan bir marta o'tilgach cookie/localStorage shu yerda qoladi.
+                ctx = await open_profile(p, headless=not headed)
                 try:
+                    await seed_cookies(ctx)
+                    page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                    page.set_default_timeout(45000)
                     await page.goto(HOME_URL, wait_until="domcontentloaded")
                     await page.wait_for_selector("#bookingview")
                     async with page.expect_navigation(wait_until="domcontentloaded"):
@@ -196,9 +210,8 @@ async def fetch_snapshot(headed: bool = False) -> dict:
                     except PWTimeout:
                         pass
                     content = await page.content()
-                    await ctx.storage_state(path=str(SESSION_FILE))  # yangilangan cookie'lar
                 finally:
-                    await browser.close()
+                    await ctx.close()
             return parse_results(content)
         except (CaptchaError, ParseError):
             raise
@@ -216,18 +229,29 @@ async def interactive_login() -> None:
     from playwright.async_api import async_playwright
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=False)
-        kw = dict(user_agent=UA, locale="uz-UZ", timezone_id="Asia/Tashkent")
-        if SESSION_FILE.exists():
-            kw["storage_state"] = str(SESSION_FILE)
-        ctx = await browser.new_context(**kw)
-        page = await ctx.new_page()
-        await page.goto(HOME_URL)
-        print("Oynada qidiruvni bajaring, CAPTCHA chiqsa o'zingiz o'ting. Natija (reyslar) ko'ringach Enter bosing.")
-        await asyncio.get_running_loop().run_in_executor(None, sys.stdin.readline)
-        await ctx.storage_state(path=str(SESSION_FILE))
-        await browser.close()
-    print(f"Sessiya saqlandi: {SESSION_FILE}")
+        ctx = await open_profile(p, headless=False)
+        await seed_cookies(ctx)
+        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+        await page.goto(HOME_URL, wait_until="domcontentloaded")
+        await page.wait_for_selector("#bookingview")
+        await page.evaluate(
+            """([o,d,dt]) => {const f=document.getElementById('bookingview');
+               f.from_iata.value=o; f.to_iata.value=d; f.depdate.value=dt; f.submit();}""",
+            [ORIGIN, DEST, FLIGHT_DATE])
+        print("Brauzer oynasida CAPTCHA chiqsa, o'zingiz o'ting. Reyslar ro'yxati ochilsa oyna o'zi yopiladi (10 daqiqagacha kutaman).")
+        for _ in range(300):
+            await asyncio.sleep(2)
+            try:
+                if "captcha" not in page.url.lower() and await page.query_selector(".booking-ticket-item, .tariffs-row"):
+                    break
+            except Exception:  # sahifa o'tish paytida
+                pass
+        else:
+            await ctx.close()
+            sys.exit("Vaqt tugadi: natija sahifasi ochilmadi.")
+        await asyncio.sleep(2)
+        await ctx.close()
+    print(f"Sessiya profilga saqlandi: {PROFILE_DIR}. Endi botni ishga tushiring (CAPTCHA qayta so'ralmasligi kerak).")
 
 
 # ----------------------------------------------------------------------------- formatlash / diff
