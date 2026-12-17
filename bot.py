@@ -56,6 +56,19 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
 # shunda tasodifiy tokenlar yolg'on signal bermaydi.
 STUDENT_RE = re.compile(r"talaba|студент|student|\bSD50\b", re.I)
 
+def _load_dotenv(path: str = ".env") -> None:
+    """Lokal ishga tushirish uchun oddiy .env o'qigich (mavjud env o'zgaruvchilarni bosmaydi)."""
+    try:
+        for line in Path(path).read_text().splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                if v.strip():
+                    os.environ.setdefault(k.strip(), v.strip())
+    except FileNotFoundError:
+        pass
+
+
+_load_dotenv()
 DATA_DIR = Path(os.environ.get("DATA_DIR", "./data"))
 STATE_FILE = DATA_DIR / "state.json"
 SESSION_FILE = DATA_DIR / "session.json"
